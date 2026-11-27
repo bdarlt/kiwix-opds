@@ -32,7 +32,6 @@ def report_versions():
 
 def probe(zim_path):
     from libzim.reader import Archive
-    from libzim import __version__ as libzim_version  # may not exist
 
     print("=" * 60)
     print(f"PROBING: {zim_path}")
