@@ -12,7 +12,8 @@ This repo is early-stage. There are **no packages, tests, or runnable product co
 
 - `initial-specs.md` - the original problem statement and desires.
 - `specs.md` - the current authoritative design (v2): architecture, SQLite schema, phase logic, OPDS feed shape, decisions log, gotchas, open questions. **Read this before designing or writing code.**
-- `docs/adl/adr00{1..5}.md` - accepted decisions (note: directory is `adl`, not `adr`) with rationale and review triggers.
+- `docs/adl/adr00{1..6}.md` - accepted decisions (note: directory is `adl`, not `adr`) with rationale and review triggers. ADR-006 adopts the knowledge graph in `graphify-out/` as repository infrastructure.
+- `docs/graphify/` - open questions and their answers for graph work, one file per item (`questions/Q<n>.md`, `answers/Q<n>.md`), with `questions/index.md` as the status table. See `docs/graphify/README.md`.
 - `src/prototypes/` - throwaway probes, not a package (see below).
 - `opds/` - vendored OPDS specification docs and JSON/RNC schemas (reference material, do not edit).
 
@@ -64,6 +65,15 @@ Configured in `pyproject.toml`; agents should follow these exactly:
 - Pyright is **strict** for `src` and `tests`. libzim has no stubs, so `reportMissingTypeStubs` and unknown-type reports are disabled for it only; keep everything else fully typed.
 - pytest has `filterwarnings = ["error"]`: any warning fails the suite, so avoid deprecated APIs and unclosed resources.
 - Mark tests touching real ZIM files with `@pytest.mark.slow` / `@pytest.mark.integration`.
+
+### Recording questions and decisions
+
+- An open question goes in `docs/graphify/questions/Q<n>.md` (next free number, never reused) with the front matter from `docs/graphify/README.md`, and gets a row in `docs/graphify/questions/index.md`.
+- An answer goes in `docs/graphify/answers/Q<n>.md` with the decision, the reasoning, and what was rejected.
+- Durable answers are **promoted**: architecture, language, storage, schema, and license decisions to `docs/adl/` as an ADR; anything else to the document that owns the topic (`specs.md`, `AGENTS.md`, a module header). Set `promoted_to:` in the answer and leave a summary plus link behind.
+- Never leave an answer only in `docs/graphify/` when it constrains the design. The graph should hold one canonical copy of a decision, not a question/answer pair that drifts from an ADR.
+- `docs/graphify/` is documentation and is extracted into the knowledge graph; do not add it to `.graphifyignore`.
+- Deliberate graph exclusions are recorded in `.graphifyignore` with a comment, not left implicit in a run.
 
 ## Gotchas that will bite you
 

@@ -1,0 +1,18 @@
+.gitignore
+.git
+.crush
+.agents
+.venv
+skills-lock.json
+graphify-out
+uv.lock
+
+# Superseded HTML copies of the OPDS 1.2 spec. The design targets the 1.2 and
+# 2.0 markdown; extracting these adds near-duplicate nodes without new edges.
+# See docs/graphify/answers/Q1.md.
+opds/opds-0.9.html
+opds/opds-1.0.html
+opds/opds-1.1.html
+
+**/__PYCACHE__
+**/__pycache__
