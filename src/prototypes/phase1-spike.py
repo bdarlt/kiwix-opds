@@ -20,6 +20,7 @@ import sys
 import time
 import traceback
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -64,6 +65,7 @@ INVENTORY_FIELDS = [
     "iter_by_path",
     "get_entry_by_path_ratio",
     "dirent_cache_max",
+    "iterate",
     "error_first",
 ]
 
@@ -275,39 +277,58 @@ class Progress:
             self.drawn = False
 
 
+def iter_dirents_sequential(archive: Archive) -> Iterator[Entry]:
+    """Cluster-order dirent iteration: sequential reads, no random cache misses."""
+    return archive.iter_efficient()
+
+
+def iter_dirents_by_id(archive: Archive, total: int) -> Iterator[Entry]:
+    """Id-order dirent iteration, the recipe ADR-001 describes."""
+    for index in range(total):
+        yield archive.get_entry_by_id(index)
+
+
 def scan_zim(
-    info: ZimInfo, current: int, progress: Progress, cache_entries: int
+    info: ZimInfo,
+    current: int,
+    progress: Progress,
+    cache_entries: int,
+    iterate: str,
 ) -> tuple[dict[str, str], Counter[str]]:
     archive = Archive(info.path)
     if cache_entries > 0:
         archive.dirent_cache_max_size = cache_entries
     tally = Tally(entry_count=archive.entry_count)
     tally.dirent_cache_max = archive.dirent_cache_max_size
+    if iterate == "iter_efficient":
+        dirents: Iterator[Entry] = iter_dirents_sequential(archive)
+    else:
+        dirents = iter_dirents_by_id(archive, tally.entry_count)
 
     started = time.perf_counter()
-    for index in range(tally.entry_count):
+    for seen, entry in enumerate(dirents, start=1):
         try:
-            _, is_redirect = entry_digest(archive, index)
-            if is_redirect:
+            if entry.is_redirect:
                 tally.redirects += 1
             else:
-                entry = archive.get_entry_by_id(index)
                 item = item_for(entry)
                 if item is not None:
                     tally.record_item(entry.path, item.mimetype, item.size)
         except Exception as exc:
             tally.record_error(exc)
         progress.draw(
-            current, info.path.name, index + 1, tally.entry_count, time.perf_counter() - started
+            current, info.path.name, seen, tally.entry_count, time.perf_counter() - started
         )
     progress.finish()
 
     elapsed = time.perf_counter() - started
-    row = build_row(info, archive, tally, elapsed)
+    row = build_row(info, archive, tally, elapsed, iterate)
     return row, tally.mimes
 
 
-def build_row(info: ZimInfo, archive: Archive, tally: Tally, elapsed: float) -> dict[str, str]:
+def build_row(
+    info: ZimInfo, archive: Archive, tally: Tally, elapsed: float, iterate: str
+) -> dict[str, str]:
     ratio = probe_access_methods(archive, tally, elapsed)
     return {
         "zim_file": info.path.name,
@@ -333,6 +354,7 @@ def build_row(info: ZimInfo, archive: Archive, tally: Tally, elapsed: float) -> 
         "iter_by_path": "present" if iter_by_path_available(archive) else "absent",
         "get_entry_by_path_ratio": f"{ratio:.2f}",
         "dirent_cache_max": str(tally.dirent_cache_max),
+        "iterate": iterate,
         "error_first": tally.first_error,
     }
 
@@ -417,6 +439,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--limit", type=int, default=None, help="scan only the first N ZIMs")
     parser.add_argument(
+        "--iterate",
+        choices=("iter_efficient", "by_id"),
+        default="iter_efficient",
+        help="dirent iteration strategy: cluster order (default) or id order",
+    )
+    parser.add_argument(
         "--dirent-cache",
         type=int,
         default=0,
@@ -458,6 +486,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"libzim {libzim_version()} on {platform.platform()}")
     print(f"dirent cache: {'libzim default' if args.dirent_cache == 0 else args.dirent_cache}")
+    print(f"iteration: {args.iterate}")
     print()
 
     progress = Progress(args.progress, len(selected))
@@ -469,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for position, info in enumerate(selected, start=1):
             try:
-                row, mimes = scan_zim(info, position, progress, args.dirent_cache)
+                row, mimes = scan_zim(info, position, progress, args.dirent_cache, args.iterate)
             except Exception as exc:
                 traceback.print_exc()
                 row = {field_name: "" for field_name in INVENTORY_FIELDS}

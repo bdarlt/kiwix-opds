@@ -32,6 +32,12 @@ interrupted run still leaves aggregate stats on disk.
 misses on nearly every entry). The `dirent_cache_max` column records what was
 used, so runs with and without the tuning stay comparable.
 
+`--iterate iter_efficient|by_id` picks the dirent walk. `iter_efficient`
+(default) reads dirents in cluster order, so disk reads are sequential;
+`by_id` is the id loop ADR-001 describes and suffers random lookups. The
+`iterate` column records which was used. Run the same ZIMs both ways to see
+whether the cache matters for the strategy you picked.
+
 ## zim-slowness.py
 
 Explains why one ZIM is slower than another: file size, dirent counts, whether
