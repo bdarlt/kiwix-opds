@@ -25,3 +25,19 @@ uv run --with libzim python src/prototypes/phase1-spike.py /mnt/contents/kiwix \
 ```
 
 Ctrl-C finishes the current ZIM and then stops, so partial rows survive.
+`inventory.csv` and `mime-global.csv` are rewritten after every ZIM, so an
+interrupted run still leaves aggregate stats on disk.
+
+`--dirent-cache N` raises libzim's dirent cache (default 512, which a large ZIM
+misses on nearly every entry). The `dirent_cache_max` column records what was
+used, so runs with and without the tuning stay comparable.
+
+## zim-slowness.py
+
+Explains why one ZIM is slower than another: file size, dirent counts, whether
+the dirent cache spills, cold vs warm cache scans, and `get_entry_by_id` vs
+`get_entry_by_path` cost.
+
+```bash
+uv run --with libzim python src/prototypes/zim-slowness.py a.zim b.zim
+```

@@ -63,6 +63,7 @@ INVENTORY_FIELDS = [
     "libzim_version",
     "iter_by_path",
     "get_entry_by_path_ratio",
+    "dirent_cache_max",
     "error_first",
 ]
 
@@ -97,6 +98,7 @@ class Tally:
     fallback_matches: int = 0
     min_size: int | None = None
     max_size: int | None = None
+    dirent_cache_max: int = 0
     first_error: str = ""
     mimes: Counter[str] = field(default_factory=Counter)
     target_mimes: Counter[str] = field(default_factory=Counter)
@@ -274,10 +276,13 @@ class Progress:
 
 
 def scan_zim(
-    info: ZimInfo, current: int, progress: Progress
+    info: ZimInfo, current: int, progress: Progress, cache_entries: int
 ) -> tuple[dict[str, str], Counter[str]]:
     archive = Archive(info.path)
+    if cache_entries > 0:
+        archive.dirent_cache_max_size = cache_entries
     tally = Tally(entry_count=archive.entry_count)
+    tally.dirent_cache_max = archive.dirent_cache_max_size
 
     started = time.perf_counter()
     for index in range(tally.entry_count):
@@ -327,6 +332,7 @@ def build_row(info: ZimInfo, archive: Archive, tally: Tally, elapsed: float) -> 
         "libzim_version": libzim_version(),
         "iter_by_path": "present" if iter_by_path_available(archive) else "absent",
         "get_entry_by_path_ratio": f"{ratio:.2f}",
+        "dirent_cache_max": str(tally.dirent_cache_max),
         "error_first": tally.first_error,
     }
 
@@ -411,6 +417,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--limit", type=int, default=None, help="scan only the first N ZIMs")
     parser.add_argument(
+        "--dirent-cache",
+        type=int,
+        default=0,
+        metavar="N",
+        help="libzim dirent cache size in entries (0 = libzim default, 512). "
+        "Large ZIMs miss on nearly every lookup at the default.",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=Path(__file__).resolve().parent / "spike1-output",
@@ -443,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
 
     print(f"libzim {libzim_version()} on {platform.platform()}")
+    print(f"dirent cache: {'libzim default' if args.dirent_cache == 0 else args.dirent_cache}")
     print()
 
     progress = Progress(args.progress, len(selected))
@@ -450,31 +465,42 @@ def main(argv: list[str] | None = None) -> int:
     rows: list[dict[str, str]] = []
     started = time.perf_counter()
 
-    for position, info in enumerate(selected, start=1):
-        try:
-            row, mimes = scan_zim(info, position, progress)
-        except Exception as exc:
-            traceback.print_exc()
-            row = {field_name: "" for field_name in INVENTORY_FIELDS}
-            row.update({"zim_file": info.path.name, "error_first": f"{type(exc).__name__}: {exc}"})
-            mimes = Counter()
-        rows.append(row)
-        write_csv(args.out / "inventory.csv", INVENTORY_FIELDS, rows)
-        write_csv(args.out / f"mime-{info.path.stem}.csv", MIME_FIELDS, mime_rows(info, mimes))
-        global_mimes.update(mimes)
-        print(
-            f"[{position}/{len(selected)}] {info.path.name} "
-            f"entries={row['entry_count']} targets={row['target_matches']} "
-            f"fallback={row['fallback_matches']} errors={row['errors']} "
-            f"reconciled={row['reconciled']} {row['scan_seconds']}s",
-            flush=True,
-        )
+    interrupted = False
+    try:
+        for position, info in enumerate(selected, start=1):
+            try:
+                row, mimes = scan_zim(info, position, progress, args.dirent_cache)
+            except Exception as exc:
+                traceback.print_exc()
+                row = {field_name: "" for field_name in INVENTORY_FIELDS}
+                row.update(
+                    {"zim_file": info.path.name, "error_first": f"{type(exc).__name__}: {exc}"}
+                )
+                mimes = Counter()
+            rows.append(row)
+            global_mimes.update(mimes)
+            # Global stats are rewritten after every ZIM, so an interrupted run
+            # (Ctrl-C, lost connection) still leaves a complete summary on disk.
+            write_csv(args.out / "inventory.csv", INVENTORY_FIELDS, rows)
+            write_csv(args.out / f"mime-{info.path.stem}.csv", MIME_FIELDS, mime_rows(info, mimes))
+            write_global_mimes(args.out / "mime-global.csv", global_mimes)
+            print(
+                f"[{position}/{len(selected)}] {info.path.name} "
+                f"entries={row['entry_count']} targets={row['target_matches']} "
+                f"fallback={row['fallback_matches']} errors={row['errors']} "
+                f"reconciled={row['reconciled']} {row['scan_seconds']}s",
+                flush=True,
+            )
+    except KeyboardInterrupt:
+        interrupted = True
+        progress.finish()
+        print(f"Interrupted after {len(rows)} of {len(selected)} ZIMs", file=sys.stderr)
 
     total_seconds = time.perf_counter() - started
     write_global_mimes(args.out / "mime-global.csv", global_mimes)
     print_summary(rows, global_mimes, set(TARGET_MIMES), total_seconds)
     print(f"CSV output: {args.out}")
-    return 0
+    return 130 if interrupted else 0
 
 
 def mime_rows(info: ZimInfo, mimes: Counter[str]) -> list[dict[str, str]]:
