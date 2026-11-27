@@ -1,0 +1,96 @@
+[project]
+name = "zim-opds-scanner"
+version = "0.1.0"
+description = "Two-phase scanner that indexes ZIM files into SQLite for an OPDS server"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "BSD-3-Clause"
+
+dependencies = [
+    "libzim>=4.1,<5",
+]
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.390",
+    "pytest>=8.3",
+    "ruff>=0.7",
+]
+
+[tool.uv]
+# Lockfile is the reproducibility contract. Treat uv.lock as a build artifact
+# that gets committed and reviewed like source.
+package = false  # set true only if you plan to `pip install` this project itself
+
+# --- Ruff: lint + format ---
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# Start strict-ish, loosen if a rule proves annoying. Better to disable
+# a specific rule later than to start with `select = ["E", "F"]` and miss bugs.
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+    "RUF", # ruff-specific rules
+    "TID", # flake8-tidy-imports
+    "PTH", # prefer pathlib
+    "RET", # flake8-return
+    "ARG", # unused arguments (catches dead parameters early)
+]
+ignore = [
+    "E501",  # line length is handled by the formatter
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["ARG"]  # pytest fixtures often need unused params
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+# --- Pyright: strict type checking ---
+
+[tool.pyright]
+include = ["src", "tests"]
+exclude = [".venv", "build", "dist"]
+typeCheckingMode = "strict"
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+
+# libzim is a compiled Cython module without shipped stubs. Declaring it
+# `unknown` here means Pyright won't flag every libzim call as missing types,
+# while still holding the rest of the codebase to `strict`.
+reportMissingTypeStubs = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+reportUnknownArgumentType = false
+
+# --- Pytest ---
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+]
+markers = [
+    "slow: tests that scan a real ZIM file (skipped by default unless -m slow)",
+    "integration: tests that need a real ZIM on disk",
+]
+# Default: skip slow tests. Run with `pytest -m slow` to include them.
+filterwarnings = [
+    "error",  # turn warnings into errors — catches deprecations early
+]
