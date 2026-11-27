@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fnmatch
 import platform
 import shutil
 import sys
@@ -151,12 +152,18 @@ def iter_by_path_available(archive: Archive) -> bool:
     return hasattr(archive, "iter_by_path")
 
 
-def probe_access_methods(archive: Archive, tally: Tally) -> float:
-    """Compare get_entry_by_id against get_entry_by_path on a small sample."""
+def probe_access_methods(archive: Archive, tally: Tally, contiguous_seconds: float) -> float:
+    """Compare get_entry_by_id against get_entry_by_path on a small sample.
+
+    The sample is spread across the whole archive so the comparison sees the
+    same pages the full scan saw, and the by-id pass is reported net of what
+    the timed full scan took per entry.
+    """
     sample = min(SAMPLE_ITEMS, tally.entry_count)
     if sample == 0:
         return 0.0
-    indices = list(range(sample))
+    step = max(1, tally.entry_count // sample)
+    indices = [index * step for index in range(sample)]
 
     started = time.perf_counter()
     for index in indices:
@@ -168,9 +175,10 @@ def probe_access_methods(archive: Archive, tally: Tally) -> float:
         entry_digest(archive, index)
     by_id = time.perf_counter() - started
 
-    if by_id == 0.0:
+    by_id_per_entry = min(by_id / sample, contiguous_seconds / max(1, tally.entry_count))
+    if by_id_per_entry <= 0.0:
         return 0.0
-    return by_path / by_id
+    return by_path / sample / by_id_per_entry
 
 
 @dataclass(frozen=True)
@@ -195,8 +203,20 @@ def human_bytes(size: int) -> str:
     return f"{value:.1f} TiB"
 
 
-def preflight(zims: list[ZimInfo], limit: int | None) -> list[ZimInfo]:
-    selected = zims if limit is None else zims[:limit]
+def select(
+    zims: list[ZimInfo], include: list[str], exclude: list[str], limit: int | None
+) -> list[ZimInfo]:
+    """Filter by fnmatch pattern on the file name, then keep the first `limit`."""
+    kept = [
+        info
+        for info in zims
+        if (not include or any(fnmatch.fnmatch(info.path.name, pat) for pat in include))
+        and not any(fnmatch.fnmatch(info.path.name, pat) for pat in exclude)
+    ]
+    return kept if limit is None else kept[:limit]
+
+
+def preflight(zims: list[ZimInfo], selected: list[ZimInfo]) -> list[ZimInfo]:
     total = sum(info.size_bytes for info in selected)
     print(f"Pre-flight: {len(selected)} of {len(zims)} ZIMs, {human_bytes(total)} total")
     print(f"Free space in output dir: {available_space_text(selected)}")
@@ -283,7 +303,7 @@ def scan_zim(
 
 
 def build_row(info: ZimInfo, archive: Archive, tally: Tally, elapsed: float) -> dict[str, str]:
-    ratio = probe_access_methods(archive, tally) if tally.items >= 0 else 0.0
+    ratio = probe_access_methods(archive, tally, elapsed)
     return {
         "zim_file": info.path.name,
         "zim_name": metadata(archive, "Name"),
@@ -375,6 +395,20 @@ def print_summary(
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Phase 1 (dirent-only) ZIM scan spike")
     parser.add_argument("library", type=Path, help="directory containing *.zim files")
+    parser.add_argument(
+        "--include",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="only ZIM file names matching this glob (repeatable, e.g. --include '*gutenberg*')",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="skip ZIM file names matching this glob (repeatable)",
+    )
     parser.add_argument("--limit", type=int, default=None, help="scan only the first N ZIMs")
     parser.add_argument(
         "--out",
@@ -401,7 +435,11 @@ def main(argv: list[str] | None = None) -> int:
     if not zims:
         print(f"no *.zim files in {args.library}", file=sys.stderr)
         return 2
-    selected = preflight(zims, args.limit)
+    selected = select(zims, args.include, args.exclude, args.limit)
+    if not selected:
+        print("no ZIMs left after --include/--exclude", file=sys.stderr)
+        return 2
+    preflight(zims, selected)
     args.out.mkdir(parents=True, exist_ok=True)
 
     print(f"libzim {libzim_version()} on {platform.platform()}")

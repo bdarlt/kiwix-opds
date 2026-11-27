@@ -16,6 +16,9 @@ otherwise.
 ```bash
 # smoke run first
 uv run --with libzim python src/prototypes/phase1-spike.py /mnt/contents/kiwix --limit 2
+# name ZIMs explicitly: --include/--exclude are repeatable file-name globs
+uv run --with libzim python src/prototypes/phase1-spike.py /mnt/contents/kiwix \
+    --include '*gutenberg*' --include '*wikisource*' --exclude '*booksdash*'
 # the real run; --progress auto drops the status line when piped to a file
 uv run --with libzim python src/prototypes/phase1-spike.py /mnt/contents/kiwix \
     --out ~/spike1-output > ~/spike1.log 2>&1
