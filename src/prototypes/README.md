@@ -38,6 +38,18 @@ used, so runs with and without the tuning stay comparable.
 `iterate` column records which was used. Run the same ZIMs both ways to see
 whether the cache matters for the strategy you picked.
 
+`--triage off|index|hybrid` queries the ZIM's own title index before scanning
+ZIMs over 40,000 entries, recording `index_hits=N` or `index_empty`. Triage is
+a fishing trip: a bite proves there is a fish, no bites only proves there were
+no bites. A miss never skips a ZIM, because recall is known to be incomplete
+(a 49-entry ZIM with 25 PDFs scores 0). Small ZIMs are recorded as
+`header_small` and fully scanned, since a dirent walk there costs less than the
+query.
+
+Deliberately not searching for the hardware limit: the threshold sits at
+40,000 entries rather than at the measured crossover, so a scan never competes
+with anything else the machine is doing.
+
 ## zim-slowness.py
 
 Explains why one ZIM is slower than another: file size, dirent counts, whether

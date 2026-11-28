@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from libzim.reader import Archive, Entry, Item
+from libzim.suggestion import SuggestionSearcher
 
 TARGET_MIMES: dict[str, str] = {
     "application/pdf": "PDF",
@@ -66,10 +67,17 @@ INVENTORY_FIELDS = [
     "get_entry_by_path_ratio",
     "dirent_cache_max",
     "iterate",
+    "quarter_rates",
+    "triage",
+    "triage_hits",
     "error_first",
 ]
 
 MIME_FIELDS = ["zim_file", "mimetype", "target", "count"]
+
+BOOK_QUERIES = (".pdf", "pdf", ".epub", "epub", ".mobi", "mobi")
+
+TRIAGE_THRESHOLD = 40_000
 
 SAMPLE_ITEMS = 1000
 PROGRESS_REFRESH_SECONDS = 0.5
@@ -282,10 +290,98 @@ def iter_dirents_sequential(archive: Archive) -> Iterator[Entry]:
     return archive.iter_efficient()
 
 
+class PhaseTiming:
+    """Track a Phase 1 scan in quarters, so a rate change mid-scan is visible.
+
+    A drop at the halfway point is usually the OS page cache running out and
+    reads starting to come off disk; quarters show where it happens.
+    """
+
+    QUARTERS = 4
+
+    def __init__(self, entry_count: int) -> None:
+        self.total = max(1, entry_count)
+        self.boundaries = [(self.total * part) // self.QUARTERS for part in range(5)]
+        self.seen = 0
+        self.seconds = 0.0
+        self.marks: list[float] = []
+
+    def at_boundary(self, seen: int) -> bool:
+        return seen in self.boundaries[1:]
+
+    def record(self, seen: int, elapsed: float) -> None:
+        self.seen = seen
+        self.seconds = elapsed
+        self.marks.append(elapsed)
+
+    def quarter_rates(self) -> list[float]:
+        marks = [0.0, *self.marks]
+        return [
+            (self.boundaries[i + 1] - self.boundaries[i]) / max(1e-9, marks[i + 1] - marks[i])
+            for i in range(min(self.QUARTERS, len(marks) - 1))
+        ]
+
+    def summary(self) -> str:
+        return " ".join(f"q{i + 1}={rate:,.0f}/s" for i, rate in enumerate(self.quarter_rates()))
+
+
 def iter_dirents_by_id(archive: Archive, total: int) -> Iterator[Entry]:
     """Id-order dirent iteration, the recipe ADR-001 describes."""
     for index in range(total):
         yield archive.get_entry_by_id(index)
+
+
+def run_triage(
+    archive: Archive,
+    triage: str,
+    info: ZimInfo,
+    tally: Tally,
+    progress: Progress,
+) -> tuple[str, int]:
+    """Decide whether to trust, ignore, or ask the title index before scanning.
+
+    Returns the mode actually used and the number of candidate book paths the
+    index reported. Triage only ever adds confidence, never removes a ZIM from
+    the scan.
+    """
+    if triage == "off":
+        return "off", 0
+    small = tally.entry_count <= TRIAGE_THRESHOLD
+    if triage == "fast" and small:
+        return "skipped_small", 0
+    if triage in ("index", "hybrid") and small:
+        return "header_small", 0
+    progress.finish()
+    started = time.perf_counter()
+    try:
+        hits = triage_hits(archive)
+        outcome = f"index_hits={hits}" if hits else "index_empty"
+    except Exception as exc:
+        tally.record_error(exc)
+        hits = 0
+        outcome = "index_error"
+    spent = time.perf_counter() - started
+    print(f"    triage {info.path.name}: {outcome} in {spent:.2f}s", flush=True)
+    return outcome, hits
+
+
+def triage_hits(archive: Archive) -> int:
+    """Ask the ZIM's own title index how many candidates match a book query.
+
+    A bite proves there is a fish; no bites only proves there were no bites.
+    Recall is known to be incomplete (a 49-entry ZIM with 25 PDFs scores 0),
+    so a hit may trigger work but a miss never closes a ZIM on its own.
+    """
+    searcher = SuggestionSearcher(archive)
+    found: set[str] = set()
+    for query in BOOK_QUERIES:
+        suggestion = searcher.suggest(query)
+        count = suggestion.get_estimated_matches()
+        for path in suggestion.get_results(0, count):
+            suffix = Path(path).suffix.lower()
+            if suffix in EXT_FALLBACK:
+                found.add(path)
+    return len(found)
 
 
 def scan_zim(
@@ -294,17 +390,20 @@ def scan_zim(
     progress: Progress,
     cache_entries: int,
     iterate: str,
+    triage: str,
 ) -> tuple[dict[str, str], Counter[str]]:
     archive = Archive(info.path)
     if cache_entries > 0:
         archive.dirent_cache_max_size = cache_entries
     tally = Tally(entry_count=archive.entry_count)
     tally.dirent_cache_max = archive.dirent_cache_max_size
+    triage_mode, triage_hits = run_triage(archive, triage, info, tally, progress)
     if iterate == "iter_efficient":
         dirents: Iterator[Entry] = iter_dirents_sequential(archive)
     else:
         dirents = iter_dirents_by_id(archive, tally.entry_count)
 
+    timing = PhaseTiming(tally.entry_count)
     started = time.perf_counter()
     for seen, entry in enumerate(dirents, start=1):
         try:
@@ -316,18 +415,26 @@ def scan_zim(
                     tally.record_item(entry.path, item.mimetype, item.size)
         except Exception as exc:
             tally.record_error(exc)
-        progress.draw(
-            current, info.path.name, seen, tally.entry_count, time.perf_counter() - started
-        )
+        now = time.perf_counter() - started
+        if timing.at_boundary(seen):
+            timing.record(seen, now)
+        progress.draw(current, info.path.name, seen, tally.entry_count, now)
     progress.finish()
 
     elapsed = time.perf_counter() - started
-    row = build_row(info, archive, tally, elapsed, iterate)
+    row = build_row(info, archive, tally, elapsed, iterate, timing.summary())
+    row["triage"] = triage_mode
+    row["triage_hits"] = str(triage_hits)
     return row, tally.mimes
 
 
 def build_row(
-    info: ZimInfo, archive: Archive, tally: Tally, elapsed: float, iterate: str
+    info: ZimInfo,
+    archive: Archive,
+    tally: Tally,
+    elapsed: float,
+    iterate: str,
+    quarter_rates: str,
 ) -> dict[str, str]:
     ratio = probe_access_methods(archive, tally, elapsed)
     return {
@@ -355,6 +462,7 @@ def build_row(
         "get_entry_by_path_ratio": f"{ratio:.2f}",
         "dirent_cache_max": str(tally.dirent_cache_max),
         "iterate": iterate,
+        "quarter_rates": quarter_rates,
         "error_first": tally.first_error,
     }
 
@@ -439,6 +547,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--limit", type=int, default=None, help="scan only the first N ZIMs")
     parser.add_argument(
+        "--triage",
+        choices=("off", "index", "hybrid"),
+        default="off",
+        help=f"query the title index first for ZIMs over {TRIAGE_THRESHOLD:,} entries: "
+        "off, index (all large ZIMs), or hybrid (record small ZIMs as header-scanned)",
+    )
+    parser.add_argument(
         "--iterate",
         choices=("iter_efficient", "by_id"),
         default="iter_efficient",
@@ -487,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"libzim {libzim_version()} on {platform.platform()}")
     print(f"dirent cache: {'libzim default' if args.dirent_cache == 0 else args.dirent_cache}")
     print(f"iteration: {args.iterate}")
+    print(f"triage: {args.triage} (threshold {TRIAGE_THRESHOLD:,} entries)")
     print()
 
     progress = Progress(args.progress, len(selected))
@@ -498,7 +614,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for position, info in enumerate(selected, start=1):
             try:
-                row, mimes = scan_zim(info, position, progress, args.dirent_cache, args.iterate)
+                row, mimes = scan_zim(
+                    info, position, progress, args.dirent_cache, args.iterate, args.triage
+                )
             except Exception as exc:
                 traceback.print_exc()
                 row = {field_name: "" for field_name in INVENTORY_FIELDS}
@@ -517,7 +635,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{position}/{len(selected)}] {info.path.name} "
                 f"entries={row['entry_count']} targets={row['target_matches']} "
                 f"fallback={row['fallback_matches']} errors={row['errors']} "
-                f"reconciled={row['reconciled']} {row['scan_seconds']}s",
+                f"triage={row['triage']} reconciled={row['reconciled']} {row['scan_seconds']}s "
+                f"[{row['quarter_rates']}]",
                 flush=True,
             )
     except KeyboardInterrupt:
