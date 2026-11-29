@@ -96,6 +96,23 @@ def classify_path(path: str, mimetype: str) -> Classification:
     return Classification(target=False, fallback=Path(path).suffix.lower() in EXT_FALLBACK)
 
 
+class WatchdogExpired(Exception):
+    """Raised when a ZIM stops making observable progress."""
+
+
+# A stall means the scan itself stopped: the counter only moves inside this
+# process, so a dead TCP connection to a passive reader does NOT reset it and
+# the run keeps going. Set to 0 to disable.
+WATCHDOG_SECONDS = 300.0
+
+
+def format_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{secs:02d}s"
+
+
 @dataclass
 class Tally:
     """Phase 1 counters for one ZIM."""
@@ -215,22 +232,56 @@ def human_bytes(size: int) -> str:
     return f"{value:.1f} TiB"
 
 
+OPDSIGNORE_NAME = ".opdsignore"
+
+
+def read_opdsignore(path: Path) -> list[str]:
+    """Read a curation list: one glob per line, blank lines and # comments skipped."""
+    if not path.is_file():
+        return []
+    patterns: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            patterns.append(line)
+    return patterns
+
+
+def matches(name: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
+
+
 def select(
-    zims: list[ZimInfo], include: list[str], exclude: list[str], limit: int | None
-) -> list[ZimInfo]:
-    """Filter by fnmatch pattern on the file name, then keep the first `limit`."""
+    zims: list[ZimInfo],
+    include: list[str],
+    exclude: list[str],
+    ignore: list[str],
+    limit: int | None,
+) -> tuple[list[ZimInfo], list[str]]:
+    """Apply curation then CLI filters; return the selection and the ignored names."""
+    ignored = [info.path.name for info in zims if matches(info.path.name, ignore)]
     kept = [
         info
         for info in zims
-        if (not include or any(fnmatch.fnmatch(info.path.name, pat) for pat in include))
-        and not any(fnmatch.fnmatch(info.path.name, pat) for pat in exclude)
+        if not matches(info.path.name, ignore)
+        and (not include or matches(info.path.name, include))
+        and not matches(info.path.name, exclude)
     ]
-    return kept if limit is None else kept[:limit]
+    return (kept if limit is None else kept[:limit]), ignored
 
 
-def preflight(zims: list[ZimInfo], selected: list[ZimInfo]) -> list[ZimInfo]:
+def preflight(
+    zims: list[ZimInfo], selected: list[ZimInfo], ignore_path: Path, ignored: list[str]
+) -> list[ZimInfo]:
     total = sum(info.size_bytes for info in selected)
     print(f"Pre-flight: {len(selected)} of {len(zims)} ZIMs, {human_bytes(total)} total")
+    if ignored:
+        print(f"opdsignore: {ignore_path} excludes {len(ignored)} ZIMs")
+        for name in ignored:
+            print(f"  ignored  {name}")
+    else:
+        advice = "" if ignore_path.is_file() else " - create one to curate this library"
+        print(f"opdsignore: {ignore_path} (absent or empty){advice}")
     print(f"Free space in output dir: {available_space_text(selected)}")
     print()
     print(f"  {'size':>10}  name")
@@ -258,21 +309,28 @@ class Progress:
         self.total = total
         self.last_draw = 0.0
         self.drawn = False
+        self.begun = 0.0
+        self.alive = 0.0
+        self.seen: tuple[str, int, int] = ("", 0, 0)
 
     def draw(
         self, current: int, name: str, entries_done: int, entry_count: int, elapsed: float
     ) -> None:
-        if not self.enabled:
-            return
         now = time.perf_counter()
-        if now - self.last_draw < PROGRESS_REFRESH_SECONDS:
+        if self.begun == 0.0:
+            self.begun = now
+        self.alive = now
+        self.seen = (name, entries_done, entry_count)
+        if not self.enabled or now - self.last_draw < PROGRESS_REFRESH_SECONDS:
             return
         self.last_draw = now
         rate = entries_done / elapsed if elapsed > 0 else 0.0
         share = entries_done / entry_count if entry_count else 0.0
+        remaining = max(0.0, entry_count - entries_done) / rate if rate > 0 else 0.0
         line = (
             f"\r[{current}/{self.total}] {name[:40]:<40} "
-            f"{entries_done:>9,}/{entry_count:,} {share:5.1%} {rate:>10,.0f}/s"
+            f"{entries_done:>9,}/{entry_count:,} {share:5.1%} {rate:>10,.0f}/s "
+            f"eta {format_duration(remaining)}"
         )
         sys.stdout.write(line)
         sys.stdout.flush()
@@ -283,6 +341,27 @@ class Progress:
             sys.stdout.write("\n")
             sys.stdout.flush()
             self.drawn = False
+        self.begun = 0.0
+
+    def watchdog(self) -> None:
+        """Exit rather than hang, so an outer loop can restart a stuck ZIM.
+
+        The counter only advances inside this process; a connection to a passive
+        reader cannot move it, so silence here means the scan itself is stuck.
+        """
+        if WATCHDOG_SECONDS <= 0 or self.begun == 0.0:
+            return
+        stalled = time.perf_counter() - max(self.alive, self.begun)
+        if stalled < WATCHDOG_SECONDS:
+            return
+        name, done, total = self.seen
+        sys.stdout.write("\n")
+        print(
+            f"WATCHDOG: '{name}' made no progress for {format_duration(stalled)}, "
+            f"last at {done:,} of {total:,} entries. Exiting so an outer loop can retry.",
+            file=sys.stderr,
+        )
+        raise WatchdogExpired(stalled)
 
 
 def iter_dirents_sequential(archive: Archive) -> Iterator[Entry]:
@@ -419,6 +498,7 @@ def scan_zim(
         if timing.at_boundary(seen):
             timing.record(seen, now)
         progress.draw(current, info.path.name, seen, tally.entry_count, now)
+        progress.watchdog()
     progress.finish()
 
     elapsed = time.perf_counter() - started
@@ -547,6 +627,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--limit", type=int, default=None, help="scan only the first N ZIMs")
     parser.add_argument(
+        "--opdsignore",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=f"glob file to honour (default: {OPDSIGNORE_NAME} in the library directory)",
+    )
+    parser.add_argument(
         "--triage",
         choices=("off", "index", "hybrid"),
         default="off",
@@ -592,11 +679,14 @@ def main(argv: list[str] | None = None) -> int:
     if not zims:
         print(f"no *.zim files in {args.library}", file=sys.stderr)
         return 2
-    selected = select(zims, args.include, args.exclude, args.limit)
+    ignore_path = args.opdsignore or (args.library / OPDSIGNORE_NAME)
+    selected, ignored = select(
+        zims, args.include, args.exclude, read_opdsignore(ignore_path), args.limit
+    )
     if not selected:
-        print("no ZIMs left after --include/--exclude", file=sys.stderr)
+        print("no ZIMs left after opdsignore/--include/--exclude", file=sys.stderr)
         return 2
-    preflight(zims, selected)
+    preflight(zims, selected, ignore_path, ignored)
     args.out.mkdir(parents=True, exist_ok=True)
 
     print(f"libzim {libzim_version()} on {platform.platform()}")
@@ -643,6 +733,14 @@ def main(argv: list[str] | None = None) -> int:
         interrupted = True
         progress.finish()
         print(f"Interrupted after {len(rows)} of {len(selected)} ZIMs", file=sys.stderr)
+    except WatchdogExpired as expired:
+        interrupted = True
+        progress.finish()
+        print(
+            f"Stopped after {len(rows)} of {len(selected)} ZIMs: {expired}. "
+            f"Finished rows are on disk.",
+            file=sys.stderr,
+        )
 
     total_seconds = time.perf_counter() - started
     write_global_mimes(args.out / "mime-global.csv", global_mimes)

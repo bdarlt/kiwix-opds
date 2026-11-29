@@ -50,6 +50,12 @@ Deliberately not searching for the hardware limit: the threshold sits at
 40,000 entries rather than at the measured crossover, so a scan never competes
 with anything else the machine is doing.
 
+`.opdsignore` in the library directory curates the pile: one file-name glob per
+line, blank lines and `#` comments skipped (ADR-007). Matching ZIMs are never
+opened and are listed in the pre-flight summary. `--opdsignore PATH` points at a
+different file; an absent file means no curation and the pre-flight says so.
+Note it does not record *why* a ZIM was excluded, only that it was.
+
 ## zim-slowness.py
 
 Explains why one ZIM is slower than another: file size, dirent counts, whether
