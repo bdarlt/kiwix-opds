@@ -114,11 +114,29 @@ EXT_FALLBACK = {
 }
 ```
 
+**Normalise MIME before matching.** Stored types carry HTTP-style parameters
+(`text/html; charset=utf-8`, and MediaWiki even embeds
+`profile="https://www.mediawiki.org/wiki/Specs/SVG/1.0.0"`). Split on the first
+`;`, strip, lowercase, and use that as the key for both classification and the
+histogram; keep the raw value if the parameters ever need diagnosing. Malformed
+values (`WEBP`, `undefined`) are lowercased but not repaired, so they stay
+visible rather than silently becoming valid types.
+
+**Fallback is admitted, and its origin is recorded.** A path ending in a book
+extension whose MIME is not a book type is still a target: something claims it
+is a book, and `application/octet-stream` is not a claim, it is an absence of
+one. `target_source` records `mime` or `ext` so inferred books stay
+auditable with `WHERE target_source = 'ext'` instead of a re-scan.
+
+No size, path, or confidence heuristic is applied. If the `ext` rows turn out
+to contain mischief, that is a decision to make with data from the column, not
+one to pre-empt now.
+
 **Record everything, not just targets.** Phase 1 inserts *all* dirents (targets and non-targets), with a `target` boolean column. Benefits:
 
 - Phase 2 is an indexed query, not a re-scan.
 - "Does this ZIM have any PDFs?" is answerable without touching dirents again.
-- MIME-fallback hits (`.pdf` served as `application/octet-stream`) become visible as a diagnostic.
+- MIME-fallback hits are targets, and `target_source = 'ext'` keeps them visible as a diagnostic.
 
 Cost is trivial — a few extra rows per ZIM.
 
@@ -134,7 +152,8 @@ CREATE TABLE entries (
     path         TEXT NOT NULL,
     mime         TEXT NOT NULL,
     size         INTEGER,
-    target       INTEGER NOT NULL DEFAULT 0,   -- 1 if interesting MIME type
+    target       INTEGER NOT NULL DEFAULT 0,   -- 1 if a book (see target_source)
+    target_source TEXT,                        -- 'mime' | 'ext' | NULL
     -- enrichment (NULL = pending)
     title        TEXT,
     creator      TEXT,
@@ -151,9 +170,24 @@ CREATE INDEX idx_pending ON entries(target, enriched_at)
     WHERE target = 1 AND enriched_at IS NULL;
 CREATE INDEX idx_language ON entries(language)
     WHERE target = 1 AND enriched_at IS NOT NULL;
+
+-- One row per ZIM, so an unchanged file is never rescanned (ADR-007).
+CREATE TABLE zim_scan (
+    zim_filename      TEXT PRIMARY KEY,
+    filesize          INTEGER NOT NULL,
+    checksum          TEXT,              -- 32 hex chars, NULL if unavailable
+    uuid              TEXT,
+    schema_version    INTEGER NOT NULL,  -- bump when Phase 1 output changes
+    triage            TEXT,              -- off | header_small | index_hits | index_empty
+    triage_hits       INTEGER,
+    phase1_completed_at TIMESTAMP,
+    phase1_seconds    REAL
+);
 ```
 
 Use WAL mode during scan; server opens read-only (`?mode=ro&immutable=1`) after scan completes.
+
+**Skip rules (ADR-007).** Before opening a ZIM, Phase 1 consults, in order: `opdsignore` globs in the library directory (never open), then `zim_scan` matched on `zim_filename` + `filesize` + `checksum` + `schema_version` (never reopen an unchanged file). Above 40,000 entries the ZIM's title index is queried once as triage; a miss may only confirm a ZIM a previous full scan already found empty, never close a ZIM seen for the first time.
 
 **Escape hatch:** `sqlite3 index.db .dump > index.sql` gives you a diffable artifact if you ever want human-readable intermediate state.
 

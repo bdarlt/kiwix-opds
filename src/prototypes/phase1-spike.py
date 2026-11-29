@@ -70,6 +70,7 @@ INVENTORY_FIELDS = [
     "quarter_rates",
     "triage",
     "triage_hits",
+    "fallback_breakdown",
     "error_first",
 ]
 
@@ -89,8 +90,20 @@ class Classification:
     fallback: bool
 
 
+def normalise_mime(raw: str) -> str:
+    """Reduce a stored MIME to type/subtype, lowercase, parameters dropped.
+
+    HTTP-style parameters are legal (`text/html; charset=utf-8`) and MediaWiki
+    even embeds a `profile=` in SVG types, so the parameter must not become part
+    of the key. Malformed values (`WEBP`, `undefined`) are lowercased but not
+    otherwise repaired: they stay visible as what they are.
+    """
+    return raw.split(";", 1)[0].strip().lower()
+
+
 def classify_path(path: str, mimetype: str) -> Classification:
     """Decide whether a dirent points at a book, from path and MIME alone."""
+    mimetype = normalise_mime(mimetype)
     if mimetype in TARGET_MIMES:
         return Classification(target=True, fallback=False)
     return Classification(target=False, fallback=Path(path).suffix.lower() in EXT_FALLBACK)
@@ -129,6 +142,7 @@ class Tally:
     first_error: str = ""
     mimes: Counter[str] = field(default_factory=Counter)
     target_mimes: Counter[str] = field(default_factory=Counter)
+    fallback_mimes: Counter[str] = field(default_factory=Counter)
 
     def record_item(self, path: str, mimetype: str, size: int) -> None:
         self.items += 1
@@ -139,6 +153,7 @@ class Tally:
             self.target_mimes[mimetype] += 1
         elif verdict.fallback:
             self.fallback_matches += 1
+            self.fallback_mimes[mimetype] += 1
         self.min_size = size if self.min_size is None else min(self.min_size, size)
         self.max_size = size if self.max_size is None else max(self.max_size, size)
 
@@ -491,7 +506,7 @@ def scan_zim(
             else:
                 item = item_for(entry)
                 if item is not None:
-                    tally.record_item(entry.path, item.mimetype, item.size)
+                    tally.record_item(entry.path, normalise_mime(item.mimetype), item.size)
         except Exception as exc:
             tally.record_error(exc)
         now = time.perf_counter() - started
@@ -505,6 +520,9 @@ def scan_zim(
     row = build_row(info, archive, tally, elapsed, iterate, timing.summary())
     row["triage"] = triage_mode
     row["triage_hits"] = str(triage_hits)
+    row["fallback_breakdown"] = "; ".join(
+        f"{mime} x{count}" for mime, count in tally.fallback_mimes.most_common()
+    )
     return row, tally.mimes
 
 

@@ -56,6 +56,22 @@ opened and are listed in the pre-flight summary. `--opdsignore PATH` points at a
 different file; an absent file means no curation and the pre-flight says so.
 Note it does not record *why* a ZIM was excluded, only that it was.
 
+MIME types are normalised before matching: everything after the first `;` is
+dropped and the rest lowercased, so `text/html; charset=utf-8` and
+`image/svg+xml; ... profile="..."` count as one type. Malformed values such as
+`WEBP` or `undefined` are lowercased only, and stay visible as malformed.
+
+## show-books.py
+
+Lists every `.pdf`/`.epub`/`.mobi` path in one ZIM with the MIME type the ZIM
+actually stores, flagging `MISLABELLED` where the two disagree, and showing
+redirects that pretend to be books. This is the tool for asking "what is this
+ZIM lying about?" when a fallback count appears.
+
+```bash
+uv run --with libzim python src/prototypes/show-books.py some.zim --limit 20
+```
+
 ## zim-slowness.py
 
 Explains why one ZIM is slower than another: file size, dirent counts, whether
