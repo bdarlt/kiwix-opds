@@ -1,6 +1,9 @@
 # graphify - generated graph output; rebuild with /graphify
 graphify-out
 
+# local zim files for debugging should not be committed
+*.zim
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
