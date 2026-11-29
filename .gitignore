@@ -4,6 +4,9 @@ graphify-out
 # local zim files for debugging should not be committed
 *.zim
 
+# spike CSV output is regenerated, not reviewed
+src/prototypes/spike*-output/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

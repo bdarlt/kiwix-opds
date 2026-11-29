@@ -72,6 +72,42 @@ ZIM lying about?" when a fallback count appears.
 uv run --with libzim python src/prototypes/show-books.py some.zim --limit 20
 ```
 
+## phase2-spike.py
+
+Spike 2 from `docs/adl/adr001.md`: Phase 2 (enrichment) cost for every book a
+Phase 1 pass would find. For each target it reads the blob exactly once, then
+timed separately: the read, the document open, metadata, and cover
+render/thumbnail. CSV goes to `spike2-output/` next to the script.
+
+```bash
+uv run --with libzim --with pypdfium2 --with pillow --with ebooklib \
+    python src/prototypes/phase2-spike.py . --limit 5   # smoke
+# the real run on the iiab box (same corpus as spike 1)
+uv run --with libzim --with pypdfium2 --with pillow --with ebooklib \
+    python src/prototypes/phase2-spike.py /mnt/content/kiwix \
+    --out ~/spike2-full > ~/spike2-full.log 2>&1
+```
+
+Expect it to be quick: 220 local books took 4.5 s. What matters is the per-stage
+split and per-format coverage, not the wall clock. The curated iiab library has
+almost no EPUBs (its 2,687 targets are mostly `wikiversity` PDFs), so the EPUB
+numbers have to come from a Gutenberg ZIM such as `gutenberg_en_lcc-k`.
+
+PDF uses `pypdfium2` (BSD) for open/metadata/page render, then a stdlib
+`xml.etree` scan of the XMP packet when the Info dictionary is incomplete
+(ADR-008), so no extra dependency. `pymupdf` is deliberately absent: AGPL is not
+upstreamable to Kiwix. EPUB uses `ebooklib`; MOBI is not wired up and is recorded
+as `unavailable`.
+
+`--limit N` caps books per ZIM (default 0 = all). `--project-books N` sets the
+covered-book count the per-book mean is projected to (default 2,687).
+`phase2.csv` is rewritten after every ZIM, so an interrupted run keeps its data.
+
+Missing optional packages are reported, not faked: a book with no library for its
+format lands in `error = unavailable: ...` and is counted separately from a real
+failure. `doc_copy` records how the blob was handed to the parser; it is `bytes`
+for both formats, because that measured faster than a `ctypes` array.
+
 ## zim-slowness.py
 
 Explains why one ZIM is slower than another: file size, dirent counts, whether

@@ -65,7 +65,15 @@ https://{opds-host}/raw/{ZIM_NAME}/content/{PATH/IN/ZIM}
 
 ## Phase 1 — dirent vomit
 
-**Binary parse with `mmap`** (fastest; no libzim iteration overhead):
+**Use the `libzim` public API, per ADR-002.** The block below is kept only as a
+description of the on-disk layout, in case a future need forces a closer look.
+It is **superseded**: do not implement it. `Archive.iter_efficient()` returns
+dirents in cluster order through a maintained parser, and the measured cost
+(1.04M entries in 9.84 min, ADR-001) showed no problem worth owning a parser
+for.
+
+```python
+# SUPERSEDED (ADR-002) — kept for the layout explanation, not as code to run.
 
 ```python
 import mmap, struct
@@ -96,7 +104,9 @@ def scan_dirents(zim_path):
         mm.close()
 ```
 
-**`size`** comes from `libzim`: `arch.get_entry_by_path(path).get_item().size` — dirent-adjacent, no decompression. *(Open question: confirm in your libzim version — see bottom.)*
+**`size`** comes from `libzim`: `item.size` is populated without decompression
+(confirmed on libzim 4.1.0, ADR-002 Evidence). Note `item.content` is a
+read-only `memoryview`, and pulling it twice costs a second decompression.
 
 **MIME filter + fallback:**
 
@@ -233,13 +243,28 @@ def enrich(db, zim_name, path, mime):
         enriched_at=CURRENT_TIMESTAMP WHERE zim=? AND path=?""", (...))
 ```
 
-**Per-format extractors (decompress ~10 KB, not the whole book):**
+**Per-format extractors (one `item.content` read; cost is the cover, not the read):**
 
-- **EPUB:** `zipfile.ZipFile(BytesIO(data))` → `META-INF/container.xml` → OPF → `<dc:*>`, cover via `<item properties="cover-image">` or `<meta name="cover">`.
-- **PDF:** `pypdfium2` (BSD) or `pymupdf` (AGPL — check license). Render page 0 at 96 DPI. Metadata via `doc.get_metadata()`. Fall back to ZIM favicon if blank/corrupt.
-- **MOBI:** PalmDB header + EXTH (author `100`, title `503`, cover `201`/`202`, thumb `203`). Direct parse ~60 lines, or use `mobi` with `TemporaryDirectory`.
+Measured on 220 real books (218 Gutenberg EPUBs, 2 PDFs, ADR-001 Phase 2
+Results): the ZIM read is 1.0 ms median, metadata is effectively free, and
+cover extraction plus thumbnail encoding is 9.3 ms median, the dominant term.
+Decompression is already too cheap to optimise, so do not contort the code to
+read less of the book; spend the effort on the cover step instead.
 
-**Failure handling:** guard `Image.open`; log to `error` column; fall back to ZIM favicon; clear `error` + reset `enriched_at` to retry.
+- **EPUB:** `zipfile.ZipFile(BytesIO(data))` → `META-INF/container.xml` → OPF → `<dc:*>`, cover via `<item properties="cover-image">` or `<meta name="cover">`. Use `zipfile` + an XML parser in production, not `ebooklib` (AGPL). Do not assume `dc:creator` exists: 20 of 218 real Gutenberg EPUBs had none, so the feed must render a treeless author rather than borrow the ZIM's `Creator` (see the honesty rule below). 86 of 218 covers were PNG, which costs 2.3x a JPEG to thumbnail (19.3 ms vs 8.5 ms median) — expect a PNG-heavy ZIM to look slower with identical code.
+- **PDF:** `pypdfium2` (BSD) only. `pymupdf` is AGPL and is **not** an option for a project meant to be upstreamed to Kiwix. Render page 0 at 96 DPI; ~14 ms for a 7.6 MiB, 613-page book. Metadata via `get_metadata_dict()` (legacy Info); use `pypdf` for the XMP packet when Info is blank, because `pypdfium2` does not expose XMP. Fall back to ZIM favicon if blank/corrupt.
+- **MOBI:** PalmDB header + EXTH (author `100`, title `503`, cover `201`/`202`, thumb `203`). Direct parse ~60 lines, or use `mobi` with `TemporaryDirectory`. Not yet exercised.
+
+**Memory is 2x the book, per worker.** `item.content` is a read-only
+`memoryview`; PDF parsers cannot take it and it cannot be wrapped zero-copy
+(`from_buffer` needs a writable buffer). Copying into a `ctypes` array costs one
+copy but not `bytes`' extra intermediate. Budget 2x the largest book per worker,
+cap workers at 2-4, and never assume the largest book seen so far is the largest
+one that exists.
+
+**Failure handling:** guard `Image.open`; log to `error` column; fall back to ZIM favicon; clear `error` + reset `enriched_at` to retry. Record a missing extractor as `unavailable` rather than as a book failure: a deploy without `pypdfium2` must be visibly incomplete, not visibly broken.
+
+**Metadata source order and versions (ADR-008).** Read the PDF Info dictionary first, then the XMP packet from the same bytes with a stdlib XML parse; `pypdf` is an optional fallback, not a dependency. `libzim` requires **4.1+** (`iter_efficient` does not exist in any 3.x or in 4.0.0). Keep `pyproject.toml` bounds broad and pin the security floor (`Pillow>=13`) in the deployment lockfile. Close every `PdfDocument`/`PdfPage` in a `finally`; PDFium's native heap is invisible to the GC.
 
 ## Cover storage
 
@@ -345,11 +370,11 @@ Discovering this against 50 mock entries is much cheaper than against 50,000 rea
 |---|---|---|
 | Scanner language | Python | I/O-bound; best EPUB/PDF/MOBI libs; fast iteration |
 | Server language | Go | Single static binary; no runtime deps; small + secure |
-| Phase 1 reader | raw `mmap` + `struct` | No libzim iteration overhead; never touches clusters |
+| Phase 1 reader | `libzim` public API, cluster-order walk | ADR-002; format changes are upstream's problem. Measured 1.04M entries in 9.84 min |
 | Phase 1 records | **all** dirents, with `target` flag | Resumable, diagnostic, avoids re-scan |
 | Intermediate | SQLite (WAL, read-only at serve) | Resumable, queryable, crash-safe, schema-flexible |
-| Metadata read | one `item.content` per match | Decompress once, feed extractors |
-| Cover storage | files on disk, SHA256-keyed | Stable URL, no per-request decompression, dedupe on rebuild |
+| Metadata read | one `item.content` per match | Decompress once, feed extractors. Measured 1.0 ms median |
+| Cover storage | files on disk, SHA256-keyed | Stable URL, no per-request decompression, dedupe on rebuild. Thumbnail step costs 9.3 ms median, the bulk of enrichment |
 | URL for acquisition | `/raw/` | Byte-exact, no server-side processing |
 | URL host | single origin (Go proxies `/raw`) | Avoids CORS on covers |
 | Parallelism | multiprocess across ZIMs | Files independent; within-file is I/O bound |
